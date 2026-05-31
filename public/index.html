@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shell</title>
+    <link rel="icon" href="/public/favicon.ico">
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+            background: #0a0a0a;
+            color: #ddd;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        #auth {
+            position: fixed;
+            inset: 0;
+            background: #0a0a0a;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+        }
+        #auth form {
+            background: #111;
+            padding: 2rem;
+            border: 1px solid #333;
+            border-radius: 8px;
+            width: 100%;
+            max-width: 320px;
+        }
+        #auth input {
+            width: 100%;
+            padding: 0.75rem;
+            background: #1a1a1a;
+            border: 1px solid #333;
+            color: #ddd;
+            font-size: 1rem;
+            margin-bottom: 1rem;
+        }
+        #auth button {
+            width: 100%;
+            padding: 0.75rem;
+            background: #222;
+            border: 1px solid #444;
+            color: #ddd;
+            cursor: pointer;
+        }
+        #auth button:hover { background: #333; }
+        #main { display: none; flex: 1; flex-direction: column; }
+        #output {
+            flex: 1;
+            overflow-y: auto;
+            padding: 1rem;
+            font-size: 14px;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+        #input-bar {
+            display: flex;
+            align-items: flex-end;
+            border-top: 1px solid #333;
+            background: #111;
+            padding: 0.5rem;
+        }
+        #cmd {
+            flex: 1;
+            resize: none;
+            background: #1a1a1a;
+            border: 1px solid #333;
+            color: #ddd;
+            padding: 0.5rem;
+            font-family: inherit;
+            font-size: 14px;
+            line-height: 1.4;
+            max-height: 4.2em; /* 3 lines */
+            overflow-y: auto;
+        }
+        #send {
+            margin-left: 0.5rem;
+            width: 40px;
+            height: 40px;
+            background: #222;
+            border: 1px solid #444;
+            color: #ddd;
+            cursor: pointer;
+            font-size: 18px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        #send.stop { background: #5c0000; border-color: #900; }
+        .line { margin-bottom: 2px; }
+    </style>
+</head>
+<body>
+    <div id="auth">
+        <form id="pwform">
+            <input type="password" id="pw" placeholder="Password" autofocus>
+            <button type="submit">Enter</button>
+        </form>
+    </div>
+
+    <div id="main">
+        <div id="output"></div>
+        <div id="input-bar">
+            <textarea id="cmd" rows="1" placeholder="Type command..."></textarea>
+            <button id="send">▶</button>
+        </div>
+    </div>
+
+    <script>
+        const authDiv = document.getElementById('auth');
+        const mainDiv = document.getElementById('main');
+        const pwForm = document.getElementById('pwform');
+        const pwInput = document.getElementById('pw');
+        const output = document.getElementById('output');
+        const cmd = document.getElementById('cmd');
+        const sendBtn = document.getElementById('send');
+
+        let currentController = null;
+        let password = '';
+
+        pwForm.onsubmit = async (e) => {
+            e.preventDefault();
+            password = pwInput.value;
+            const res = await fetch('/auth', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({password})
+            });
+            if (res.ok) {
+                authDiv.style.display = 'none';
+                mainDiv.style.display = 'flex';
+                cmd.focus();
+            } else {
+                alert('Wrong password');
+                pwInput.value = '';
+            }
+        };
+
+        function autoGrow() {
+            cmd.rows = 1;
+            const lines = cmd.value.split('\n').length;
+            cmd.rows = Math.min(Math.max(lines, 1), 3);
+        }
+        cmd.addEventListener('input', autoGrow);
+
+        cmd.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendOrStop();
+            }
+        });
+
+        sendBtn.onclick = sendOrStop;
+
+        async function sendOrStop() {
+            if (currentController) {
+                currentController.abort();
+                currentController = null;
+                sendBtn.textContent = '▶';
+                sendBtn.classList.remove('stop');
+                return;
+            }
+
+            const command = cmd.value.trim();
+            if (!command) return;
+
+            output.innerHTML = '';
+            sendBtn.textContent = '⏹';
+            sendBtn.classList.add('stop');
+            cmd.disabled = true;
+
+            currentController = new AbortController();
+
+            try {
+                const res = await fetch('/exec', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({command, password}),
+                    signal: currentController.signal
+                });
+
+                if (!res.ok) {
+                    const err = await res.text();
+                    appendLine(err);
+                    return;
+                }
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, {stream: true});
+
+                    let idx;
+                    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+                        const chunk = buffer.slice(0, idx);
+                        buffer = buffer.slice(idx + 2);
+                        if (chunk.startsWith('data: ')) {
+                            appendLine(chunk.slice(6));
+                        }
+                    }
+                }
+            } catch (err) {
+                if (err.name !== 'AbortError') {
+                    appendLine('Error: ' + err);
+                }
+            } finally {
+                currentController = null;
+                sendBtn.textContent = '▶';
+                sendBtn.classList.remove('stop');
+                cmd.disabled = false;
+                cmd.value = '';
+                cmd.rows = 1;
+                cmd.focus();
+            }
+        }
+
+        function appendLine(text) {
+            const div = document.createElement('div');
+            div.className = 'line';
+            div.textContent = text;
+            output.appendChild(div);
+            output.scrollTop = output.scrollHeight;
+        }
+    </script>
+</body>
+</html>
